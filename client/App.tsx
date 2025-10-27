@@ -133,11 +133,11 @@ function NavBarContent({ args }: { args: MainProps['args'] }) {
           const port = dbUrl.port || '5432';
           const dbName = dbUrl.pathname.replace(/^\/+/, '');
           const proxyPort = args.proxyPort || 5433;
-          
+
           // Get LLM info - only use config values
           const llmEndpoint = config?.llm_endpoint || 'anthropic';
           const llmModel = config?.llm_model || 'claude-sonnet-4';
-          
+
           // Format LLM provider name for display
           let llmProvider = llmEndpoint;
           if (llmEndpoint === 'anthropic') {
@@ -148,12 +148,17 @@ function NavBarContent({ args }: { args: MainProps['args'] }) {
             // Custom URL - extract domain for display
             try {
               const url = new URL(llmEndpoint);
-              llmProvider = url.hostname;
+              // Check if it's Ollama by port
+              if (url.port === '11434' || url.hostname.includes('ollama')) {
+                llmProvider = 'Ollama';
+              } else {
+                llmProvider = url.hostname;
+              }
             } catch {
               llmProvider = 'Custom';
             }
           }
-          
+
           return (
             <DbInfo>
               <InfoTable>
@@ -212,4 +217,4 @@ function App({ args }: MainProps) {
   );
 }
 
-export default App; 
+export default App;

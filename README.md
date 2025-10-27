@@ -7,6 +7,13 @@ This is a PostgreSQL proxy that intercepts all queries & provides a web interfac
 ```
 npm install
 npm run dev postgresql://user:pass@host:5432/dbname
+
+npm run dev 'postgresql://deepeda:deepeda1234!@192.168.50.20:5500/deepeda_db' -- --verbose
+
+npx tsx run.ts --mode development --port 3000 'postgresql://deepeda:deepeda1234!@192.168.50.20:5500/deepeda_db'
+
+
+psql "postgresql://deepeda:deepeda1234\!@localhost:5433/deepeda_db" -c "SELECT version();"
 ```
 
 There are two main components:

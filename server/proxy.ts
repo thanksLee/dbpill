@@ -138,7 +138,10 @@ class AdvancedPostgresProxySession implements IAdvancedProxySession {
         // The raw bytes have already been sent to the client upstream. We only care about
         // inspecting the response metadata here.
 
+        debug(`[proxy] onResult called, response type: ${result.response.type}, ResponseCode.ReadyForQuery: ${ResponseCode.ReadyForQuery}`);
+
         if (result.response.type === ResponseCode.ReadyForQuery) {
+            debug('[proxy] ReadyForQuery received, checking query stack');
             if (this.queryStack.length > 0) {
                 const query = this.queryStack.pop();
                 if (query) {
@@ -149,9 +152,8 @@ class AdvancedPostgresProxySession implements IAdvancedProxySession {
     }
 
     private async processCommand(command: Command, client: any, db: any, getRawData: () => Buffer) {
-        // debug('Processing command:', JSON.stringify(command, null, 2));
-
-        await db.sendRaw(getRawData());
+        // In raw TCP proxy mode, data is already sent to backend, so we only log here
+        debug(`[proxy] processCommand analyzing command type: ${command?.type || 'Unknown'}`);
 
         if (!command) {
             return;
@@ -159,31 +161,43 @@ class AdvancedPostgresProxySession implements IAdvancedProxySession {
 
         switch (command.type) {
             case CommandType.Query:
-                this.queryStack.push({ query: command.query, params: [] });
+                debug(`[proxy] Query command detected: ${(command as QueryCommand).query?.substring(0, 50)}`);
+                this.queryStack.push({ query: (command as QueryCommand).query, params: [] });
                 break;
             case CommandType.Parse:
-                this.queryStack.push({ query: command.query, params: [] });
+                debug(`[proxy] Parse command detected: ${(command as ParseCommand).query?.substring(0, 50)}`);
+                this.queryStack.push({ query: (command as ParseCommand).query, params: [] });
                 break;
             case CommandType.Bind:
+                debug(`[proxy] Bind command detected`);
                 if (this.queryStack.length > 0) {
                     const lastQuery = this.queryStack[this.queryStack.length - 1];
-                    lastQuery.params = command.parameters;
+                    lastQuery.params = (command as BindCommand).parameters;
                 }
                 break;
             case CommandType.Execute:
+                debug(`[proxy] Execute command detected`);
                 // The query will be executed now
                 break;
         }
     }
 
     private async logQuery(query: { query: string, params: any[] }) {
+        debug(`[proxy] logQuery called for: ${query.query?.substring(0, 50)}`);
+
         if(query.query.trim() == 'BEGIN' || query.query.trim() == 'COMMIT' || query.query.trim() == 'ROLLBACK') {
+            debug('[proxy] Skipping transaction control query');
             return;
         }
         try {
+            debug('[proxy] Analyzing query...');
             const analysis = await queryAnalyzer.analyze({query: query.query, params: query.params});
             if (analysis) {
-                queryAnalyzer.saveAnalysis(analysis);
+                debug('[proxy] Saving analysis...');
+                await queryAnalyzer.saveAnalysis(analysis);
+                debug('[proxy] Query logged successfully!');
+            } else {
+                debug('[proxy] Analysis returned null/undefined');
             }
         } catch (error) {
             console.error('Error analyzing query:', error);
@@ -243,7 +257,25 @@ const backendPort = Number(dbUrl.port) || 5432;
 function createBackendSocket(): net.Socket {
     // For local development we speak plain PG protocol to the real DB.
     // If you need TLS on the backend leg, swap this for tls.connect(...) again.
-    return net.connect({ host: backendHost, port: backendPort });
+    debug(`[proxy] Creating backend socket to ${backendHost}:${backendPort}`);
+    const socket = net.connect({ host: backendHost, port: backendPort });
+
+    socket.on('connect', () => {
+        debug(`[proxy] Backend socket connected to ${backendHost}:${backendPort}`);
+    });
+
+    socket.on('error', (err) => {
+        debug(`[proxy] Backend socket error: ${err.message}`);
+    });
+
+    socket.on('close', (hadError) => {
+        debug(`[proxy] Backend socket closed. Had error: ${hadError}`);
+    });
+
+    // No timeout - let the connection stay open as long as needed
+    socket.setNoDelay(true);
+
+    return socket;
 }
 
 // Helper function to construct proxy URL - exported for use in run.ts and run_executable.ts
@@ -268,94 +300,181 @@ export function buildProxyUrl(listener: net.Server): string {
     return proxyUrl.toString();
 }
 
-// Re-implementation of pg-serverʼs createAdvancedProxy that works with an already-accepted socket.
+// Pure TCP proxy without pg-server parsing - just forward raw bytes
 function startPgProxy(clientSock: net.Socket, pending?: Buffer) {
     const session = new AdvancedPostgresProxySession();
     session.onConnect?.(clientSock);
 
     const dbSock = createBackendSocket();
 
-    let parties: { client: any; db: CommandWriter };
-
     debug(`[proxy] startPgProxy called. Pending buffer length: ${pending ? pending.length : 'undefined'}, socket is TLS: ${clientSock instanceof tls.TLSSocket}`);
 
-    // Handle commands coming from the client
-    const { writer } = bindSocket(clientSock, (cmd, wrt) => {
-        debug(`[proxy] bindSocket callback triggered for client command: ${cmd.command.type || 'Unknown'}`);
-        if (session.onCommand) {
-            session.onCommand(cmd, parties);
-        } else {
-            // passthrough
-            dbSock.write(cmd.getRawData() as Uint8Array);
+    // Setup for parsing in the background (for logging only)
+    const dbWriter = new CommandWriter(dbSock);
+
+    // Create a fake writer for the parties object (used for error handling)
+    const fakeWriter = {
+        error: (msg: string) => {
+            console.error('[proxy] Sending error to client:', msg);
+            // Send PostgreSQL error message
+            const errBuf = Buffer.from(`E\x00\x00\x00\x00SERROR\x00C00000\x00M${msg}\x00\x00`);
+            errBuf.writeUInt32BE(errBuf.length - 1, 1);
+            clientSock.write(errBuf);
         }
-    });
+    };
 
-    // Handle responses coming from the database
-    const parser = new DbResponseParser();
-    dbSock.on('data', (buf) => {
-        // First, forward the raw bytes unmodified so the client receives exactly what the DB sent.
-        clientSock.write(buf as Uint8Array);
+    // Initialize parties immediately so it's available in callbacks
+    const parties: { client: any; db: CommandWriter } = { client: fakeWriter, db: dbWriter };
+    debug('[proxy] parties initialized');
 
-        // Then, in the background, parse the buffer so our session can still react to
-        // ReadyForQuery / Error responses, etc. Any parsing bug will no longer corrupt the
-        // stream because the client has already received the pristine data.
-        if (session.onResult) {
+    // Parse backend responses for ReadyForQuery detection
+    const responseParser = new DbResponseParser();
+    console.log('[proxy] ✓ Response parser initialized');
+
+    // Simple manual parser for extracting SQL queries from raw bytes
+    function parseQueryFromBytes(data: Buffer): string | null {
+        if (data.length < 5) return null;
+
+        const msgType = data[0];
+        // 'Q' = 81 (Simple Query)
+        // 'P' = 80 (Parse - Extended Query Protocol)
+        if (msgType === 81) { // Simple Query
+            const length = data.readUInt32BE(1);
+            if (data.length >= length + 1) {
+                // Query string starts at byte 5, null-terminated
+                const queryBytes = data.slice(5, 5 + length - 5);
+                return queryBytes.toString('utf8').replace(/\0/g, '');
+            }
+        } else if (msgType === 80) { // Parse (Extended Query)
             try {
-                parser.parse(buf, (res) => session.onResult!(res, parties));
+                const length = data.readUInt32BE(1);
+                if (data.length >= length + 1) {
+                    let offset = 5;
+                    // Skip statement name (null-terminated string)
+                    while (offset < data.length && data[offset] !== 0) offset++;
+                    offset++; // Skip null terminator
+
+                    if (offset < data.length) {
+                        // Query string (null-terminated)
+                        const queryEnd = data.indexOf(0, offset);
+                        if (queryEnd !== -1) {
+                            return data.slice(offset, queryEnd).toString('utf8');
+                        }
+                    }
+                }
             } catch (err) {
-                // Parsing errors should never impact the proxy data-flow.
-                console.error('[proxy] Error while parsing DB response:', err);
+                debug(`[proxy] Error parsing Parse message: ${(err as Error).message}`);
+            }
+        }
+        return null;
+    }
+
+    // Monitor client socket data for debugging
+    let clientDataCount = 0;
+    let totalParsedCommands = 0;
+
+    // Forward client data to backend (raw passthrough)
+    clientSock.on('data', (data) => {
+        clientDataCount++;
+        const msgType = data[0];
+        console.log(`[DATA] Client→Backend: ${data.length} bytes, type=${msgType}`);
+        debug(`[proxy] Client data #${clientDataCount}: ${data.length} bytes, forwarding to backend`);
+        debug(`[proxy] Client data hex (first 32 bytes): ${data.slice(0, Math.min(32, data.length)).toString('hex')}`);
+
+        // Forward raw data to backend
+        dbSock.write(data);
+
+        // Try to extract SQL query for logging
+        const queryText = parseQueryFromBytes(data);
+        if (queryText) {
+            totalParsedCommands++;
+            console.log(`[QUERY] ✓ Extracted query #${totalParsedCommands}: ${queryText.substring(0, 60)}${queryText.length > 60 ? '...' : ''}`);
+
+            // Add to query stack for logging when ReadyForQuery is received
+            if (session) {
+                const mockCommand: QueryCommand = {
+                    type: CommandType.Query,
+                    query: queryText
+                };
+                const mockRawCmd = {
+                    command: mockCommand,
+                    getRawData: () => data
+                };
+                (session as AdvancedPostgresProxySession).onCommand(mockRawCmd as any, parties);
             }
         }
     });
 
-    parties = { client: writer, db: new CommandWriter(dbSock) };
+    // Forward backend responses to client (raw passthrough)
+    dbSock.on('data', (buf) => {
+        debug(`[proxy] Backend data received: ${buf.length} bytes, forwarding to client`);
+        debug(`[proxy] Backend data hex (first 32 bytes): ${buf.slice(0, 32).toString('hex')}`);
+
+        // Forward raw data to client
+        clientSock.write(buf);
+
+        // Parse in background for logging (don't block the proxy)
+        try {
+            responseParser.parse(buf, (res) => {
+                debug(`[proxy] Parsed backend response type: ${res.response.type}`);
+                if (session.onResult && parties) {
+                    session.onResult(res, parties);
+                }
+            });
+        } catch (err) {
+            debug(`[proxy] Error parsing backend response (non-fatal): ${(err as Error).message}`);
+        }
+    });
 
     dbSock.on('error', (e) => {
         console.error('[proxy] Backend DB connection error:', e);
-        writer.error((e as Error).message);
+        clientSock.destroy();
     });
+
     dbSock.on('close', () => {
         debug('[proxy] Backend DB connection closed.');
-        clientSock.destroy(); // Ensure client socket is also closed
+        clientSock.destroy();
     });
+
     dbSock.setNoDelay(true);
 
-    clientSock.on('error', (err) => { // Added listener for client socket errors
-        console.error('[proxy] Client socket error (in startPgProxy):', err);
+    clientSock.on('error', (err) => {
+        console.error('[proxy] Client socket error:', err);
+        dbSock.destroy();
     });
-    clientSock.on('close', (hadError) => { // Added listener for client socket close
-        debug(`[proxy] Client socket closed (in startPgProxy). Had error: ${hadError}`);
-        if (dbSock && !dbSock.destroyed) { // Ensure backend is also closed
+
+    clientSock.on('close', (hadError) => {
+        debug(`[proxy] Client socket closed. Had error: ${hadError}`);
+        if (dbSock && !dbSock.destroyed) {
              dbSock.destroy();
         }
     });
 
-    // If we already read some bytes (e.g. plain StartupMessage) feed them into the parser.
+    // If we have pending bytes (Startup message), send them to backend
     if (pending && pending.length) {
-        debug(`[proxy] Emitting ${pending.length} pending bytes to pg-server internal processing.`);
-        clientSock.emit('data', pending);
-    } else {
-        debug('[proxy] No pending bytes to emit in startPgProxy.');
+        console.log(`[PENDING] Forwarding ${pending.length} bytes (Startup message) to backend`);
+        debug(`[proxy] Forwarding ${pending.length} pending bytes to backend`);
+        dbSock.write(pending);
+        // Startup messages don't need logging, so we just forward them
     }
 }
 
 // === Listener that understands PostgreSQL SSLRequest handshake ===
 const listener = net.createServer((rawClient) => {
     debug('[proxy] TCP connection accepted from', rawClient.remoteAddress, 'port', rawClient.remotePort);
-    
+
     rawClient.on('error', (err) => {
         console.error('[proxy] rawClient error (pre-TLS):', err);
     });
-    
+
     let hasReceivedData = false;
-    
+
     const handleFirstData = (first8: Buffer) => {
         if (hasReceivedData) return;
         hasReceivedData = true;
-        
+
         debug('[proxy] Received first data chunk:', first8.slice(0, Math.min(first8.length, 8)).toString('hex'));
-        
+
         const isSSLRequest = first8.length >= 8 && first8.readUInt32BE(4) === 0x04d2162f;
 
         if (isSSLRequest) {
@@ -370,11 +489,11 @@ const listener = net.createServer((rawClient) => {
             tlsClient.on('keylog', (line) => {
                 debug('[proxy] TLS keylog:', line.toString());
             });
-            
+
             tlsClient.on('session', (session) => {
                 debug('[proxy] TLS session established, length:', session.length);
             });
-            
+
             tlsClient.on('secureConnect', () => {
                 debug('[proxy] secureConnect fired!');
                 debug('[proxy] TLS version:', tlsClient.getProtocol());
@@ -382,7 +501,7 @@ const listener = net.createServer((rawClient) => {
                 debug('[proxy] TLS authorized:', tlsClient.authorized);
                 debug('[proxy] TLS server name:', (tlsClient as any).servername || 'none');
             });
-            
+
             tlsClient.on('OCSPResponse', (response) => {
                 debug('[proxy] OCSP response received');
             });
@@ -392,7 +511,7 @@ const listener = net.createServer((rawClient) => {
                 console.error('[proxy] Error code:', err.code);
                 console.error('[proxy] Error errno:', (err as any).errno);
             });
-            
+
             tlsClient.on('close', (hadError) => {
                 debug(`[proxy] tlsClient closed during/after handshake. Had error: ${hadError}`);
             });
@@ -429,7 +548,7 @@ const listener = net.createServer((rawClient) => {
             startPgProxy(rawClient, first8);
         }
     };
-    
+
     // Register listeners to capture the very first bytes as soon as they arrive, without waiting for the fallback timeout
     rawClient.once('data', handleFirstData);
     rawClient.once('readable', () => {
@@ -438,10 +557,10 @@ const listener = net.createServer((rawClient) => {
             handleFirstData(chunkBuf);
         }
     });
-    
+
     // Use both 'data' and 'readable' events to catch data
     const chunk = rawClient.read(0);  // just triggers the 'readable', no drain
-    
+
     rawClient.on('close', () => {
         debug('[proxy] rawClient closed');
     });

@@ -36,7 +36,13 @@ async function getConfigManager(): Promise<ConfigManager> {
 async function getCredentials(endpoint: string): Promise<string> {
     const cm = await getConfigManager();
     const config = await cm.getConfig();
-    
+
+    // Check if endpoint is Ollama (doesn't need API key)
+    // Detect by port 11434 or localhost pattern
+    if (endpoint.includes('localhost:11434') || endpoint.includes('127.0.0.1:11434') || endpoint.includes('/ollama')) {
+        return 'ollama-no-key-required';
+    }
+
     // Map endpoint to vendor for API key lookup
     let vendor = endpoint;
     switch (endpoint) {
@@ -57,7 +63,7 @@ async function getCredentials(endpoint: string): Promise<string> {
             vendor = null;
             break;
     }
-    
+
     // Try vendor-specific API key first
     if (vendor) {
         const vendorApiKey = await cm.getApiKeyForVendor(vendor);
@@ -65,9 +71,9 @@ async function getCredentials(endpoint: string): Promise<string> {
             return vendorApiKey;
         }
     }
-    
-    // Fall back to general config
-    return config.llm_api_key;
+
+    // Fall back to general config, or return dummy key for endpoints that don't need auth
+    return config.llm_api_key || 'not-required';
 }
 
 export interface Completion {

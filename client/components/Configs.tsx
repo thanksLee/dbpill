@@ -381,10 +381,10 @@ export class Configs extends Component<{}, ConfigsState> {
                 id="custom_url"
                 value={customUrl}
                 onChange={this.handleCustomUrlChange}
-                placeholder="https://api.example.com/v1"
+                placeholder="http://localhost:11434/v1 (Ollama) or https://api.example.com/v1"
                 required
               />
-              <HelpText>Enter the full URL for your custom LLM endpoint</HelpText>
+              <HelpText>Enter the full URL for your custom LLM endpoint (e.g., Ollama, LMStudio, or other OpenAI-compatible API)</HelpText>
             </FormGroup>
           )}
 
@@ -459,7 +459,7 @@ export class Configs extends Component<{}, ConfigsState> {
               data-lpignore="true"
             />
           </FormGroup>
-          
+
           <FormGroup>
             <Label htmlFor="openai_key">OpenAI API Key</Label>
             <Input
@@ -474,7 +474,7 @@ export class Configs extends Component<{}, ConfigsState> {
               data-lpignore="true"
             />
           </FormGroup>
-          
+
           <FormGroup>
             <Label htmlFor="xai_key">xAI (Grok) API Key</Label>
             <Input
@@ -489,7 +489,7 @@ export class Configs extends Component<{}, ConfigsState> {
               data-lpignore="true"
             />
           </FormGroup>
-          
+
           <FormGroup>
             <Label htmlFor="google_key">Google API Key</Label>
             <Input
@@ -535,4 +535,4 @@ export class Configs extends Component<{}, ConfigsState> {
       </Container>
     );
   }
-} 
+}
